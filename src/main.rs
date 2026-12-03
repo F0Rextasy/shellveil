@@ -3,37 +3,50 @@ mod ca;
 mod cli;
 mod config;
 mod hooks;
+mod keyring_store;
 mod policy;
 mod proxy;
 mod runner;
+mod shim;
 mod trust;
 mod vault;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
+use zeroize::Zeroizing;
 
 use crate::audit::{sanitize_terminal_text, AuditLog};
 use crate::ca::LocalCa;
-use crate::cli::{Cli, Command, HookAction, HookTarget};
+use crate::cli::{Cli, Command, HookAction, HookTarget, VaultAction};
 use crate::config::{Config, SecretRule};
 use crate::hooks::{
-    claude_deny_json, default_claude_settings_path, install_claude_hook, is_claude_hook_installed,
-    uninstall_claude_hook,
+    claude_deny_json, cursor_allow_json, cursor_deny_json, default_claude_settings_path,
+    default_codex_hooks_path, default_cursor_hooks_path, install_claude_hook, install_codex_hook,
+    install_cursor_hook, is_claude_hook_installed, is_codex_hook_installed,
+    is_cursor_hook_installed, uninstall_claude_hook, uninstall_codex_hook, uninstall_cursor_hook,
 };
-use crate::policy::{evaluate_command_compiled, parse_claude_pretool_command, PolicyDecision};
+use crate::keyring_store::{
+    backend_name, delete_secret, list_secrets, set_secret, shred_and_delete_file,
+};
+use crate::policy::{
+    evaluate_command_compiled, evaluate_paths_compiled, parse_claude_pretool_input,
+    parse_codex_hook_input, parse_cursor_hook_input, HookTargetInput, PolicyDecision,
+};
 use crate::proxy::{ProxyOptions, ProxyServer};
 use crate::runner::{enable_windows_vt, run_wrapped};
 use crate::trust::{
     global_policy_path, shellveil_home_dir, trust_config, verify_trusted, TrustStatus,
 };
-use crate::vault::{generate_starter_toml, Vault, REDACTED_MARKER};
+use crate::vault::{
+    default_allowed_host_for_key, generate_starter_toml, load_dotenv, Vault, REDACTED_MARKER,
+};
 
 fn main() {
     enable_windows_vt();
@@ -58,21 +71,29 @@ fn run() -> Result<i32> {
             let audit = Arc::new(AuditLog::new(
                 cli.audit_log.unwrap_or_else(AuditLog::default_path),
             ));
-            run_wrapped(&cli.trailing_cmd, &cfg, audit, cli.non_interactive)
+            run_wrapped(
+                &cli.trailing_cmd,
+                &cfg,
+                audit,
+                cli.non_interactive,
+                cli.policy_shim,
+            )
         }
         Some(Command::Run {
             config,
             audit_log,
             non_interactive,
             strict,
+            policy_shim,
             cmd,
         }) => {
             let cfg = Config::load_with_options(config.as_deref(), strict)?;
             let audit = Arc::new(AuditLog::new(
                 audit_log.unwrap_or_else(AuditLog::default_path),
             ));
-            run_wrapped(&cmd, &cfg, audit, non_interactive)
+            run_wrapped(&cmd, &cfg, audit, non_interactive, policy_shim)
         }
+        Some(Command::Vault { action }) => run_vault_action(action),
         Some(Command::Init { force }) => {
             let target = Path::new("shellveil.toml");
             if target.exists() && !force {
@@ -97,58 +118,21 @@ fn run() -> Result<i32> {
         }
         Some(Command::CheckCmd {
             from_claude_hook,
+            from_cursor_hook,
+            from_codex_hook,
+            quiet,
             config,
             audit_log,
             command,
-        }) => {
-            let cfg = Config::load(config.as_deref())?;
-            let compiled = cfg.compiled_policy()?;
-            let audit = AuditLog::new(audit_log.unwrap_or_else(AuditLog::default_path));
-            let workdir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-            let vault = Vault::from_config(&cfg, &workdir);
-
-            let cmd_str = if from_claude_hook {
-                let mut raw = String::new();
-                io::stdin().read_to_string(&mut raw)?;
-                match parse_claude_pretool_command(&raw)? {
-                    Some(c) => c,
-                    None => return Ok(0),
-                }
-            } else {
-                command.join(" ")
-            };
-
-            let safe_cmd = sanitize_terminal_text(&vault.redact_text(&cmd_str).0);
-
-            match evaluate_command_compiled(&cmd_str, &compiled) {
-                PolicyDecision::Allow => {
-                    if !from_claude_hook {
-                        println!("\x1b[1;42;30m ALLOWED \x1b[0m {}", safe_cmd);
-                    }
-                    Ok(0)
-                }
-                PolicyDecision::Deny { reason } | PolicyDecision::Ask { reason } => {
-                    audit.record(
-                        "BLOCKED_CMD",
-                        "DENY",
-                        None,
-                        None,
-                        format!("{} ({})", safe_cmd, reason),
-                    );
-                    if from_claude_hook {
-                        // Emit Claude Code PreToolUse structured JSON deny + stderr + exit 2 (NEVER 126).
-                        let full_reason =
-                            format!("shellveil blocked command ({}): {}", reason, safe_cmd);
-                        println!("{}", claude_deny_json(&full_reason));
-                        eprintln!("{}", full_reason);
-                        Ok(2)
-                    } else {
-                        eprintln!("\x1b[1;41;97m BLOCKED \x1b[0m {} ({})", safe_cmd, reason);
-                        Ok(126)
-                    }
-                }
-            }
-        }
+        }) => run_check_cmd(
+            from_claude_hook,
+            from_cursor_hook,
+            from_codex_hook,
+            quiet,
+            config.as_deref(),
+            audit_log,
+            &command,
+        ),
         Some(Command::Audit {
             last,
             json,
@@ -190,36 +174,311 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Command::Hook { action }) => match action {
-            HookAction::Install { target, path } => match target {
-                HookTarget::Claude => {
-                    let p = path.unwrap_or_else(default_claude_settings_path);
-                    let added = install_claude_hook(&p)?;
-                    if added {
-                        println!(
-                            "Installed Claude Code PreToolUse Bash hook in {} (backup saved as .bak)",
-                            p.display()
-                        );
-                    } else {
-                        println!(
-                            "Claude Code shellveil hook already installed in {}",
-                            p.display()
-                        );
-                    }
-                    Ok(0)
-                }
-            },
-            HookAction::Uninstall { target, path } => match target {
-                HookTarget::Claude => {
-                    let p = path.unwrap_or_else(default_claude_settings_path);
-                    let removed = uninstall_claude_hook(&p)?;
-                    println!("Removed {} shellveil hook(s) from {}", removed, p.display());
-                    Ok(0)
-                }
-            },
-        },
+        Some(Command::Hook { action }) => run_hook_action(action),
         Some(Command::TestLeak) => run_test_leak(),
         Some(Command::Doctor { config }) => run_doctor(config.as_deref()),
+    }
+}
+
+fn run_vault_action(action: VaultAction) -> Result<i32> {
+    match action {
+        VaultAction::Set { key, value } => {
+            let secret_val = match value {
+                Some(v) => Zeroizing::new(v),
+                None => {
+                    if io::stdin().is_terminal() {
+                        eprint!("Enter secret value for {}: ", key);
+                        let _ = io::stderr().flush();
+                        let mut line = String::new();
+                        io::stdin().read_line(&mut line)?;
+                        Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string())
+                    } else {
+                        let mut buf = String::new();
+                        io::stdin().read_to_string(&mut buf)?;
+                        Zeroizing::new(buf.trim_end_matches(['\r', '\n']).to_string())
+                    }
+                }
+            };
+            if secret_val.is_empty() {
+                bail!("secret value for `{}` cannot be empty", key);
+            }
+            set_secret(&key, &secret_val)?;
+            println!(
+                "\x1b[1;32mSTORED\x1b[0m `{}` in shellveil vault ({}).",
+                key,
+                backend_name()
+            );
+            Ok(0)
+        }
+        VaultAction::Delete { key } => {
+            let removed = delete_secret(&key)?;
+            if removed {
+                println!(
+                    "\x1b[1;33mDELETED\x1b[0m `{}` from shellveil vault ({}).",
+                    key,
+                    backend_name()
+                );
+            } else {
+                println!("Secret `{}` was not found in shellveil vault.", key);
+            }
+            Ok(0)
+        }
+        VaultAction::List => {
+            let names = list_secrets()?;
+            if names.is_empty() {
+                println!("No secrets stored in shellveil vault ({}).", backend_name());
+                return Ok(0);
+            }
+            println!(
+                "\x1b[1;32mSHELLVEIL VAULT KEYS\x1b[0m ({}, {} stored; values are never displayed):",
+                backend_name(),
+                names.len()
+            );
+            for name in names {
+                println!("  {}", name);
+            }
+            Ok(0)
+        }
+        VaultAction::MigrateDotenv {
+            file,
+            config,
+            delete_dotenv,
+        } => {
+            if !file.exists() {
+                bail!("dotenv file not found: {}", file.display());
+            }
+            let dotenv = load_dotenv(&file);
+            if dotenv.is_empty() {
+                bail!("no key=value entries found in {}", file.display());
+            }
+
+            let mut keys: Vec<String> = dotenv.keys().cloned().collect();
+            keys.sort();
+
+            for k in &keys {
+                if let Some(val) = dotenv.get(k) {
+                    if !val.is_empty() {
+                        set_secret(k, val)?;
+                    }
+                }
+            }
+
+            let mut cfg: Config = if config.exists() {
+                let raw = fs::read_to_string(&config)
+                    .with_context(|| format!("failed to read {}", config.display()))?;
+                toml::from_str(&raw)
+                    .with_context(|| format!("failed to parse TOML in {}", config.display()))?
+            } else {
+                Config::default()
+            };
+
+            let mut migrated = 0usize;
+            for k in &keys {
+                if dotenv.get(k).is_some_and(|v| !v.is_empty()) {
+                    let entry = cfg.secrets.entry(k.clone()).or_insert_with(|| SecretRule {
+                        source: "keyring".into(),
+                        allowed_hosts: vec![default_allowed_host_for_key(k)],
+                    });
+                    entry.source = "keyring".into();
+                    migrated += 1;
+                }
+            }
+
+            let header = "# shellveil.toml: secrets are resolved from the diskless OS keyring / encrypted vault.\n\
+                          # Review this file and run `shellveil trust` to approve it for auto-discovery.\n\n";
+            let rendered = toml::to_string_pretty(&cfg)?;
+            fs::write(&config, format!("{}{}", header, rendered))
+                .with_context(|| format!("failed to write {}", config.display()))?;
+
+            if delete_dotenv {
+                shred_and_delete_file(&file)?;
+            }
+
+            println!(
+                "\x1b[1;32mMIGRATED\x1b[0m {} secret(s) from {} into {} and updated {} to source = \"keyring\".",
+                migrated,
+                file.display(),
+                backend_name(),
+                config.display()
+            );
+            if delete_dotenv {
+                println!("Shredded and deleted plaintext {}.", file.display());
+            }
+            println!("Run `shellveil trust` to approve the updated config.");
+            Ok(0)
+        }
+    }
+}
+
+fn run_check_cmd(
+    from_claude_hook: bool,
+    from_cursor_hook: bool,
+    from_codex_hook: bool,
+    quiet: bool,
+    config: Option<&Path>,
+    audit_log: Option<PathBuf>,
+    command: &[String],
+) -> Result<i32> {
+    let cfg = Config::load(config)?;
+    let compiled = cfg.compiled_policy()?;
+    let audit = AuditLog::new(audit_log.unwrap_or_else(AuditLog::default_path));
+    let workdir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let vault = Vault::from_config(&cfg, &workdir);
+
+    let is_hook = from_claude_hook || from_cursor_hook || from_codex_hook;
+    let target = if is_hook {
+        let mut raw = String::new();
+        io::stdin().read_to_string(&mut raw)?;
+        let parsed = if from_claude_hook {
+            parse_claude_pretool_input(&raw)?
+        } else if from_cursor_hook {
+            parse_cursor_hook_input(&raw)?
+        } else {
+            parse_codex_hook_input(&raw)?
+        };
+        match parsed {
+            Some(t) => t,
+            None => {
+                if from_cursor_hook {
+                    println!("{}", cursor_allow_json());
+                }
+                return Ok(0);
+            }
+        }
+    } else {
+        HookTargetInput::Command(command.join(" "))
+    };
+
+    let (decision, display_raw, audit_kind) = match &target {
+        HookTargetInput::Command(cmd_str) => (
+            evaluate_command_compiled(cmd_str, &compiled),
+            cmd_str.clone(),
+            "BLOCKED_CMD",
+        ),
+        HookTargetInput::Paths { tool, paths } => (
+            evaluate_paths_compiled(paths, &compiled),
+            format!("{} {}", tool, paths.join(", ")),
+            "BLOCKED_PATH",
+        ),
+    };
+
+    let safe_display = sanitize_terminal_text(&vault.redact_text(&display_raw).0);
+
+    match decision {
+        PolicyDecision::Allow => {
+            if from_cursor_hook {
+                println!("{}", cursor_allow_json());
+            } else if !is_hook && !quiet {
+                println!("\x1b[1;42;30m ALLOWED \x1b[0m {}", safe_display);
+            }
+            Ok(0)
+        }
+        PolicyDecision::Deny { reason } | PolicyDecision::Ask { reason } => {
+            audit.record(
+                audit_kind,
+                "DENY",
+                None,
+                None,
+                format!("{} ({})", safe_display, reason),
+            );
+            if from_claude_hook || from_codex_hook {
+                // Emit PreToolUse structured JSON deny + stderr + exit 2 (NEVER 126).
+                let full_reason =
+                    format!("shellveil blocked tool call ({}): {}", reason, safe_display);
+                println!("{}", claude_deny_json(&full_reason));
+                eprintln!("{}", full_reason);
+                Ok(2)
+            } else if from_cursor_hook {
+                let full_reason = format!(
+                    "shellveil blocked Cursor action ({}): {}",
+                    reason, safe_display
+                );
+                println!("{}", cursor_deny_json(&full_reason));
+                eprintln!("{}", full_reason);
+                Ok(2)
+            } else {
+                eprintln!(
+                    "\x1b[1;41;97m BLOCKED \x1b[0m {} ({})",
+                    safe_display, reason
+                );
+                Ok(126)
+            }
+        }
+    }
+}
+
+fn run_hook_action(action: HookAction) -> Result<i32> {
+    match action {
+        HookAction::Install { target, path } => match target {
+            HookTarget::Claude => {
+                let p = path.unwrap_or_else(default_claude_settings_path);
+                let added = install_claude_hook(&p)?;
+                if added {
+                    println!(
+                        "Installed Claude Code PreToolUse (Bash|Read|Grep|Glob) hook in {} (backup saved as .bak)",
+                        p.display()
+                    );
+                } else {
+                    println!(
+                        "Claude Code shellveil hook already up to date in {}",
+                        p.display()
+                    );
+                }
+                Ok(0)
+            }
+            HookTarget::Cursor => {
+                let p = path.unwrap_or_else(default_cursor_hooks_path);
+                let added = install_cursor_hook(&p)?;
+                if added {
+                    println!(
+                        "Installed Cursor beforeShellExecution + beforeReadFile hooks in {} (backup saved as .bak)",
+                        p.display()
+                    );
+                } else {
+                    println!(
+                        "Cursor shellveil hooks already installed in {}",
+                        p.display()
+                    );
+                }
+                Ok(0)
+            }
+            HookTarget::Codex => {
+                let p = path.unwrap_or_else(default_codex_hooks_path);
+                let added = install_codex_hook(&p)?;
+                if added {
+                    println!(
+                        "Installed Codex CLI PreToolUse (Bash|Read|Grep|Glob) hook in {} (backup saved as .bak)",
+                        p.display()
+                    );
+                } else {
+                    println!(
+                        "Codex CLI shellveil hook already up to date in {}",
+                        p.display()
+                    );
+                }
+                Ok(0)
+            }
+        },
+        HookAction::Uninstall { target, path } => match target {
+            HookTarget::Claude => {
+                let p = path.unwrap_or_else(default_claude_settings_path);
+                let removed = uninstall_claude_hook(&p)?;
+                println!("Removed {} shellveil hook(s) from {}", removed, p.display());
+                Ok(0)
+            }
+            HookTarget::Cursor => {
+                let p = path.unwrap_or_else(default_cursor_hooks_path);
+                let removed = uninstall_cursor_hook(&p)?;
+                println!("Removed {} shellveil hook(s) from {}", removed, p.display());
+                Ok(0)
+            }
+            HookTarget::Codex => {
+                let p = path.unwrap_or_else(default_codex_hooks_path);
+                let removed = uninstall_codex_hook(&p)?;
+                println!("Removed {} shellveil hook(s) from {}", removed, p.display());
+                Ok(0)
+            }
+        },
     }
 }
 
@@ -359,6 +618,7 @@ fn run_doctor(explicit_config: Option<&Path>) -> Result<i32> {
     let home = shellveil_home_dir();
     println!("shellveil doctor");
     println!("  home dir       : {}", home.display());
+    println!("  vault backend  : {}", backend_name());
 
     match LocalCa::load_or_create(&home) {
         Ok(ca) => println!("  local MITM CA  : OK ({})", ca.cert_path().display()),
@@ -402,15 +662,39 @@ fn run_doctor(explicit_config: Option<&Path>) -> Result<i32> {
     }
 
     let claude_path = default_claude_settings_path();
-    let hook_status = if is_claude_hook_installed(&claude_path) {
+    let claude_status = if is_claude_hook_installed(&claude_path) {
         "INSTALLED"
     } else {
         "not installed (run `shellveil hook install claude`)"
     };
     println!(
         "  claude hook    : {} ({})",
-        hook_status,
+        claude_status,
         claude_path.display()
+    );
+
+    let cursor_path = default_cursor_hooks_path();
+    let cursor_status = if is_cursor_hook_installed(&cursor_path) {
+        "INSTALLED"
+    } else {
+        "not installed (run `shellveil hook install cursor`)"
+    };
+    println!(
+        "  cursor hook    : {} ({})",
+        cursor_status,
+        cursor_path.display()
+    );
+
+    let codex_path = default_codex_hooks_path();
+    let codex_status = if is_codex_hook_installed(&codex_path) {
+        "INSTALLED"
+    } else {
+        "not installed (run `shellveil hook install codex`)"
+    };
+    println!(
+        "  codex hook     : {} ({})",
+        codex_status,
+        codex_path.display()
     );
 
     match TcpListener::bind("127.0.0.1:0") {

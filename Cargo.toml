@@ -1,14 +1,14 @@
 [package]
 name = "shellveil"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
-description = "VM-less Rust zero-trust wrapper for coding agents: placeholder secret injection proxy with selective HTTPS MITM, real-time PTY stdout redaction, and destructive command policy gate."
+description = "VM-less Rust zero-trust wrapper for coding agents: diskless OS keyring vault, selective HTTPS MITM secret proxy, PTY redaction, PATH policy shim, and multi-agent hooks."
 license = "MIT"
 repository = "https://github.com/F0Rextasy/shellveil"
 homepage = "https://crates.io/crates/shellveil"
 readme = "README.md"
-exclude = ["assets/demo.gif", "assets/demo-vault.png", "PLAN.md", ".github/**"]
+exclude = ["assets/demo.gif", "assets/demo-vault.png", "assets/og-social.png", "PLAN.md", ".github/**"]
 keywords = ["security", "ai-agents", "secrets", "proxy", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -31,6 +31,7 @@ http = "1"
 portable-pty = "0.9"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 regex = "1"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
@@ -44,7 +45,7 @@ webpki-roots = "0.26"
 zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Credentials"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

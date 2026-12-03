@@ -56,6 +56,11 @@ impl Vault {
             }
             let val = if rule.source == "env" {
                 std::env::var(key).ok()
+            } else if rule.source == "keyring" {
+                crate::keyring_store::get_secret(key)
+                    .ok()
+                    .flatten()
+                    .map(|z| z.to_string())
             } else if rule.source == ".env" {
                 dotenv_map
                     .get(key)

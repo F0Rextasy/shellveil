@@ -141,14 +141,14 @@ pub struct Config {
     pub compiled_policy: Option<CompiledPolicy>,
 }
 
-/// Validate that `rule.source` is either `"env"` or a safe relative path inside the workspace
-/// (no `..` parent traversal, no absolute root, no Windows drive/UNC prefix).
+/// Validate that `rule.source` is `"env"`, `"keyring"`, or a safe relative path inside the
+/// workspace (no `..` parent traversal, no absolute root, no Windows drive/UNC prefix).
 pub fn validate_secret_source(key: &str, source: &str) -> Result<()> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         bail!("secret `{}` has empty source", key);
     }
-    if trimmed == "env" {
+    if trimmed == "env" || trimmed == "keyring" {
         return Ok(());
     }
     let p = Path::new(trimmed);
@@ -266,5 +266,21 @@ impl Config {
             return Ok(compiled.clone());
         }
         self.policy.compile()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_secret_source_accepts_keyring_env_relative_and_rejects_traversal() {
+        assert!(validate_secret_source("OPENAI_API_KEY", "keyring").is_ok());
+        assert!(validate_secret_source("OPENAI_API_KEY", "env").is_ok());
+        assert!(validate_secret_source("OPENAI_API_KEY", ".env").is_ok());
+        assert!(validate_secret_source("OPENAI_API_KEY", "config/.env.dev").is_ok());
+        assert!(validate_secret_source("OPENAI_API_KEY", "").is_err());
+        assert!(validate_secret_source("OPENAI_API_KEY", "../.env").is_err());
+        assert!(validate_secret_source("OPENAI_API_KEY", "/etc/passwd").is_err());
     }
 }

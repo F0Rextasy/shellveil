@@ -108,6 +108,10 @@ impl AuditLog {
         }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn record(
         &self,
         kind: &str,

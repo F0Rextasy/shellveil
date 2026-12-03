@@ -14,6 +14,7 @@ use crate::ca::write_combined_bundle;
 use crate::config::Config;
 use crate::policy::{evaluate_command_compiled, PolicyDecision};
 use crate::proxy::{ProxyOptions, ProxyServer};
+use crate::shim::PolicyShimGuard;
 use crate::trust::shellveil_home_dir;
 use crate::vault::Vault;
 
@@ -277,6 +278,7 @@ pub fn run_wrapped(
     cfg: &Config,
     audit: Arc<AuditLog>,
     non_interactive: bool,
+    policy_shim: bool,
 ) -> Result<i32> {
     if cmd_args.is_empty() {
         bail!("no command provided (usage: shellveil -- <command> [args...])");
@@ -368,14 +370,25 @@ pub fn run_wrapped(
     let bundle_path = shellveil_home_dir().join("ca-bundle.pem");
     write_combined_bundle(proxy.ca_cert_path(), &bundle_path)?;
 
-    let env_pairs = child_env_pairs(&vault, &proxy_url, proxy.ca_cert_path(), &bundle_path);
+    let mut env_pairs = child_env_pairs(&vault, &proxy_url, proxy.ca_cert_path(), &bundle_path);
+    let shim_guard = if policy_shim {
+        let exe = std::env::current_exe()
+            .context("failed to locate shellveil executable for --policy-shim")?;
+        let guard = PolicyShimGuard::create(&exe, cfg.loaded_from.as_deref(), Some(audit.path()))?;
+        env_pairs.extend(guard.env_pairs().iter().cloned());
+        Some(guard)
+    } else {
+        None
+    };
 
     // In headless `--non-interactive` pipelines (no TTY on stdin/stdout), stream directly via
     // OS pipes to avoid Windows ConPTY `ClosePseudoConsole` deadlocks in service/CI runners.
     if non_interactive && !io::stdin().is_terminal() && !io::stdout().is_terminal() {
-        return run_piped_streaming(
+        let code = run_piped_streaming(
             &program, cmd_args, &workdir, &env_pairs, vault, audit, proxy,
         );
+        drop(shim_guard);
+        return code;
     }
 
     let pty_system = native_pty_system();
@@ -470,6 +483,7 @@ pub fn run_wrapped(
     let _ = out_thread.join();
     drop(raw_guard);
     drop(proxy);
+    drop(shim_guard);
 
     Ok(i32::try_from(status.exit_code()).unwrap_or(1))
 }

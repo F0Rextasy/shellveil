@@ -1,0 +1,25 @@
+{
+  "version": "0.3.0",
+  "description": "VM-less Rust zero-trust wrapper for coding agents: diskless OS keyring vault, selective HTTPS MITM secret proxy, PTY redactor, PATH policy shim, and multi-agent hooks.",
+  "homepage": "https://github.com/F0Rextasy/shellveil",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/F0Rextasy/shellveil/releases/download/v0.3.0/shellveil-v0.3.0-x86_64-pc-windows-msvc.zip"
+    }
+  },
+  "bin": "shellveil.exe",
+  "checkver": {
+    "github": "https://github.com/F0Rextasy/shellveil"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/F0Rextasy/shellveil/releases/download/v$version/shellveil-v$version-x86_64-pc-windows-msvc.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt"
+    }
+  }
+}

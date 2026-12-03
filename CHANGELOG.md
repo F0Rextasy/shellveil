@@ -2,6 +2,30 @@
 
 All notable changes to `shellveil` are documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Diskless OS Keyring & AES-256-GCM Vault (`source = "keyring"`):**
+  - Windows native Win32 Credential Manager backend (`CredWriteW` / `CredReadW` / `CredDeleteW` / `CredEnumerateW` via `windows-sys`, prefix `shellveil:<KEY>`).
+  - macOS native `/usr/bin/security` Keychain CLI backend (service `shellveil`, zero C dependencies).
+  - Linux & deterministic fallback (`SHELLVEIL_VAULT_BACKEND=file` on all OSes): pure-Rust AES-256-GCM encrypted vault (`~/.shellveil/vault.enc`, `0600` on Unix) via `ring` with a random 32-byte key in `~/.shellveil/vault.key` (`0600`) or `SHELLVEIL_VAULT_KEY`, zeroizing plaintext in memory and rejecting tampered ciphertext.
+  - Zero C-linked Linux D-Bus/OpenSSL dependencies so static `x86_64-unknown-linux-musl` builds stay self-contained.
+- **`shellveil vault` CLI Subcommands:**
+  - `shellveil vault set <KEY> [--value ... | stdin]`
+  - `shellveil vault delete <KEY>`
+  - `shellveil vault list` (displays key names only; never prints secret values)
+  - `shellveil vault migrate-dotenv [--file .env] [--config shellveil.toml] [--delete-dotenv]` (imports `.env` secrets into the diskless vault, rewrites `shellveil.toml` entries to `source = "keyring"`, and optionally shreds and deletes plaintext `.env`).
+- **Child-Process `PATH` Policy Shim (`--policy-shim`):**
+  - Passing `--policy-shim` to `shellveil run` or `shellveil --policy-shim -- <cmd>` creates a session-scoped temporary shim directory prepended to child `PATH` for high-risk commands (`rm`, `git`, `curl`, `wget`, `chmod`, `kubectl`, `terraform`).
+  - Each shim gates invocations through `shellveil check-cmd --quiet` before delegating to the real binary via `SHELLVEIL_ORIG_PATH`, and cleans up the temporary directory automatically on exit.
+- **Multi-Agent Hooks (`claude` Bash|Read|Grep|Glob, `cursor`, `codex`):**
+  - Extended `shellveil check-cmd --from-claude-hook` so `Read`, `Grep`, and `Glob` targeting `.env`, `.env.*`, `~/.ssh`, `~/.aws/credentials`, `~/.gnupg/`, or custom `deny_paths` block with structured `hookSpecificOutput` JSON (`permissionDecision: "deny"`) + stderr + exit code `2`.
+  - Upgraded `shellveil hook install claude` to register `Bash|Read|Grep|Glob` (automatically upgrading older `Bash`-only hooks).
+  - Added `shellveil hook install/uninstall cursor` (`~/.cursor/hooks.json`: `beforeShellExecution` + `beforeReadFile`) with `--from-cursor-hook`, and `shellveil hook install/uninstall codex` (`~/.codex/hooks.json`: `PreToolUse`) with `--from-codex-hook`.
+  - Updated `shellveil doctor` to report the active vault backend plus Claude, Cursor, and Codex hook status.
+- **Packaging, Distribution & Open Graph Asset:**
+  - Added `install.sh` (SHA-256 verified one-line installer for Linux musl and macOS arm64/x86_64), `packaging/homebrew/shellveil.rb`, `packaging/scoop/shellveil.json`, and `assets/og-social.png` (`1280x640` Phosphor-Green CRT Vault card).
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed

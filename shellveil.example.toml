@@ -1,13 +1,14 @@
 # shellveil configuration
-# Place as `shellveil.toml` in your project root.
-# Real secrets are NEVER written here; they are read from `.env` or your shell environment at runtime.
+# Place as `shellveil.toml` in your project root and approve with `shellveil trust`.
+# Real secrets are NEVER written here; they are read from your OS keyring/vault (`source = "keyring"`),
+# `.env`, or shell environment (`source = "env"`) at runtime.
 
 [secrets.OPENAI_API_KEY]
-source = ".env"
+source = "keyring"
 allowed_hosts = ["api.openai.com"]
 
 [secrets.ANTHROPIC_API_KEY]
-source = ".env"
+source = "keyring"
 allowed_hosts = ["api.anthropic.com"]
 
 [secrets.GITHUB_TOKEN]
@@ -15,7 +16,7 @@ source = "env"
 allowed_hosts = ["api.github.com"]
 
 [policy]
-# Always blocked (exit 126) without prompting
+# Always blocked (exit 126 in CLI, exit 2 + JSON deny in agent hooks) without prompting
 deny_patterns = [
   "rm\\s+-rf\\s+(/|~|\\$HOME|\\*)",
   "curl\\s+[^|]+\\|\\s*(?:sh|bash|zsh)",
@@ -23,7 +24,7 @@ deny_patterns = [
   "chmod\\s+-R\\s+777\\s+/",
 ]
 
-# Require explicit interactive confirmation (fail-closed in non-interactive mode)
+# Require explicit interactive confirmation (fail-closed in non-interactive mode and hooks)
 ask_patterns = [
   "git\\s+push.*(?:--force|-f\\b)",
   "rm\\s+-(?:rf|fr)\\b",
@@ -32,9 +33,11 @@ ask_patterns = [
   "kubectl\\s+delete",
 ]
 
-# Sensitive host paths never allowed in agent shell commands
+# Sensitive host paths never allowed in agent shell commands or Read/Grep/Glob hooks
 deny_paths = [
   "~/.ssh/",
   "~/.aws/credentials",
   "~/.gnupg/",
+  ".env",
+  ".env.",
 ]

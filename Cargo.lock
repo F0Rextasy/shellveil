@@ -805,7 +805,7 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shellveil"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -818,6 +818,7 @@ dependencies = [
  "portable-pty",
  "rcgen",
  "regex",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",
