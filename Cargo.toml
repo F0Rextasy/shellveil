@@ -1,6 +1,6 @@
 [package]
 name = "shellveil"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.87"
 description = "VM-less Rust zero-trust wrapper for coding agents: placeholder secret injection proxy with selective HTTPS MITM, real-time PTY stdout redaction, and destructive command policy gate."

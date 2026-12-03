@@ -1,5 +1,6 @@
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -367,6 +368,16 @@ pub fn run_wrapped(
     let bundle_path = shellveil_home_dir().join("ca-bundle.pem");
     write_combined_bundle(proxy.ca_cert_path(), &bundle_path)?;
 
+    let env_pairs = child_env_pairs(&vault, &proxy_url, proxy.ca_cert_path(), &bundle_path);
+
+    // In headless `--non-interactive` pipelines (no TTY on stdin/stdout), stream directly via
+    // OS pipes to avoid Windows ConPTY `ClosePseudoConsole` deadlocks in service/CI runners.
+    if non_interactive && !io::stdin().is_terminal() && !io::stdout().is_terminal() {
+        return run_piped_streaming(
+            &program, cmd_args, &workdir, &env_pairs, vault, audit, proxy,
+        );
+    }
+
     let pty_system = native_pty_system();
     let (rows, cols) = terminal_size();
     let pair = pty_system
@@ -386,7 +397,7 @@ pub fn run_wrapped(
     for k in PROXY_ENV_REMOVE {
         builder.env_remove(k);
     }
-    for (k, v) in child_env_pairs(&vault, &proxy_url, proxy.ca_cert_path(), &bundle_path) {
+    for (k, v) in &env_pairs {
         builder.env(k, v);
     }
 
@@ -409,7 +420,8 @@ pub fn run_wrapped(
 
     // Reader thread: raw PTY bytes -> channel.
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let reader_thread = thread::spawn(move || {
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let _reader_thread = thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
@@ -421,50 +433,11 @@ pub fn run_wrapped(
                 }
             }
         }
+        drop(tx);
+        let _ = done_tx.send(());
     });
 
-    // Redactor thread: sliding-window byte-safe redaction, idle flush so prompts without `\n` appear.
-    let v_out = Arc::clone(&vault);
-    let a_out = Arc::clone(&audit);
-    let out_thread = thread::spawn(move || {
-        let mut redactor = v_out.streaming_redactor();
-        let mut out = io::stdout();
-        let mut total = 0usize;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(40)) {
-                Ok(chunk) => {
-                    let (emit, n) = redactor.push(&chunk);
-                    total += n;
-                    let _ = out.write_all(&emit);
-                    let _ = out.flush();
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let (emit, n) = redactor.flush();
-                    total += n;
-                    if !emit.is_empty() {
-                        let _ = out.write_all(&emit);
-                        let _ = out.flush();
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let (emit, n) = redactor.flush();
-                    total += n;
-                    let _ = out.write_all(&emit);
-                    let _ = out.flush();
-                    break;
-                }
-            }
-        }
-        if total > 0 {
-            a_out.record(
-                "REDACTED_OUTPUT",
-                "REDACT",
-                None,
-                None,
-                format!("redacted {} secret occurrence(s) in terminal output", total),
-            );
-        }
-    });
+    let out_thread = spawn_redactor_consumer(rx, Arc::clone(&vault), Arc::clone(&audit), false);
 
     // Stdin forwarder (detached): host stdin bytes -> PTY.
     // Keep the PTY writer alive until child exits; dropping it early closes ConPTY on Windows.
@@ -489,15 +462,141 @@ pub fn run_wrapped(
     };
 
     let status = child.wait()?;
+    drop(child);
     drop(_writer_keepalive);
     thread::sleep(Duration::from_millis(100));
     drop(pair.master);
-    let _ = reader_thread.join();
+    let _ = done_rx.recv_timeout(Duration::from_millis(500));
     let _ = out_thread.join();
     drop(raw_guard);
     drop(proxy);
 
     Ok(i32::try_from(status.exit_code()).unwrap_or(1))
+}
+
+fn spawn_redactor_consumer(
+    rx: mpsc::Receiver<Vec<u8>>,
+    vault: Arc<Vault>,
+    audit: Arc<AuditLog>,
+    to_stderr: bool,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut redactor = vault.streaming_redactor();
+        let mut total = 0usize;
+        let write_bytes = |bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+            if to_stderr {
+                let mut err = io::stderr();
+                let _ = err.write_all(bytes);
+                let _ = err.flush();
+            } else {
+                let mut out = io::stdout();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+        };
+        loop {
+            match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(chunk) => {
+                    let (emit, n) = redactor.push(&chunk);
+                    total += n;
+                    write_bytes(&emit);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let (emit, n) = redactor.flush();
+                    total += n;
+                    write_bytes(&emit);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let (emit, n) = redactor.flush();
+                    total += n;
+                    write_bytes(&emit);
+                    break;
+                }
+            }
+        }
+        if total > 0 {
+            audit.record(
+                "REDACTED_OUTPUT",
+                "REDACT",
+                None,
+                None,
+                format!("redacted {} secret occurrence(s) in terminal output", total),
+            );
+        }
+    })
+}
+
+fn spawn_pipe_pump<R: Read + Send + 'static>(
+    mut reader: R,
+    vault: Arc<Vault>,
+    audit: Arc<AuditLog>,
+    to_stderr: bool,
+) -> thread::JoinHandle<()> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let consumer = spawn_redactor_consumer(rx, vault, audit, to_stderr);
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(tx);
+        let _ = consumer.join();
+    })
+}
+
+fn run_piped_streaming(
+    program: &Path,
+    cmd_args: &[String],
+    workdir: &Path,
+    env_pairs: &[(String, String)],
+    vault: Arc<Vault>,
+    audit: Arc<AuditLog>,
+    proxy: ProxyServer,
+) -> Result<i32> {
+    let mut cmd = Command::new(program);
+    cmd.args(&cmd_args[1..])
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in PROXY_ENV_REMOVE {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env_pairs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn `{}`", cmd_args[0]))?;
+    let out_pump = child
+        .stdout
+        .take()
+        .map(|r| spawn_pipe_pump(r, Arc::clone(&vault), Arc::clone(&audit), false));
+    let err_pump = child
+        .stderr
+        .take()
+        .map(|r| spawn_pipe_pump(r, Arc::clone(&vault), Arc::clone(&audit), true));
+
+    let status = child.wait()?;
+    if let Some(h) = out_pump {
+        let _ = h.join();
+    }
+    if let Some(h) = err_pump {
+        let _ = h.join();
+    }
+    drop(proxy);
+    Ok(status.code().unwrap_or(1))
 }
 
 #[cfg(test)]

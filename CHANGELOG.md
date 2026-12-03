@@ -2,6 +2,11 @@
 
 All notable changes to `shellveil` are documented in this file.
 
+## [0.2.1] - 2026-12-03
+
+### Fixed
+- Avoided Windows ConPTY `ClosePseudoConsole` teardown hangs in headless `--non-interactive` pipelines by streaming via OS pipes when neither stdin nor stdout is a TTY, and bounded the interactive PTY reader drain wait on exit.
+
 ## [0.2.0] - 2026-12-03
 
 ### Security & Breaking Fixes
