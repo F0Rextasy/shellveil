@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a bug or compatibility issue in shellveil
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal command or shellveil.toml (redact any real secrets).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: shellveil version & OS
+      placeholder: "shellveil 0.2.0 on Windows 11 / macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "shellveil",
     version,
-    about = "VM-less Rust zero-trust wrapper for coding agents: placeholder secrets, allowlist proxy, stdout redaction, and destructive command gate.",
+    about = "VM-less Rust zero-trust wrapper for coding agents: placeholder secrets, selective HTTPS MITM allowlist proxy, PTY stdout redaction, and destructive command gate.",
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
@@ -25,6 +25,10 @@ pub struct Cli {
     #[arg(long)]
     pub non_interactive: bool,
 
+    /// Fail closed if no shellveil.toml is found in the current directory.
+    #[arg(long)]
+    pub strict: bool,
+
     /// Command and arguments to run behind the shellveil shield (`shellveil -- claude`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub trailing_cmd: Vec<String>,
@@ -37,7 +41,7 @@ pub enum HookTarget {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run a command behind the secret veil, allowlist proxy, and stdout redactor.
+    /// Run a command behind the secret veil, allowlist proxy, and PTY redactor.
     Run {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -48,6 +52,10 @@ pub enum Command {
         #[arg(long)]
         non_interactive: bool,
 
+        /// Fail closed if no shellveil.toml is found in the current directory.
+        #[arg(long)]
+        strict: bool,
+
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
@@ -56,6 +64,12 @@ pub enum Command {
     Init {
         #[arg(long)]
         force: bool,
+    },
+
+    /// Approve a repo-local shellveil.toml by recording its SHA-256 hash in ~/.shellveil/trusted.json.
+    Trust {
+        /// Path to shellveil.toml (defaults to ./shellveil.toml).
+        path: Option<PathBuf>,
     },
 
     /// Check a shell command (or Claude Code PreToolUse Bash JSON) against destructive-command policy.
@@ -90,6 +104,15 @@ pub enum Command {
     Hook {
         #[command(subcommand)]
         action: HookAction,
+    },
+
+    /// Run a live self-test verifying proxy exfil blocking, secret injection, redaction, and Claude hook exit code.
+    TestLeak,
+
+    /// Check local CA, ~/.shellveil permissions, config trust, global policy, and Claude hook status.
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
