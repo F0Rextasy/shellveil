@@ -1,0 +1,33 @@
+[package]
+name = "shellveil"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "VM-less Rust zero-trust wrapper for coding agents: placeholder secret injection proxy, real-time stdout redaction, and destructive command policy gate."
+license = "MIT"
+repository = "https://github.com/F0Rextasy/shellveil"
+readme = "README.md"
+exclude = ["assets/demo.gif", "assets/demo-vault.png", "PLAN.md"]
+keywords = ["security", "ai-agents", "secrets", "proxy", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+aho-corasick = "1"
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

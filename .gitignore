@@ -1,0 +1,5 @@
+/target
+PLAN.md
+*.tmp
+.env
+.DS_Store

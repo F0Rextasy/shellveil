@@ -1,0 +1,40 @@
+# shellveil configuration
+# Place as `shellveil.toml` in your project root.
+# Real secrets are NEVER written here; they are read from `.env` or your shell environment at runtime.
+
+[secrets.OPENAI_API_KEY]
+source = ".env"
+allowed_hosts = ["api.openai.com"]
+
+[secrets.ANTHROPIC_API_KEY]
+source = ".env"
+allowed_hosts = ["api.anthropic.com"]
+
+[secrets.GITHUB_TOKEN]
+source = "env"
+allowed_hosts = ["api.github.com"]
+
+[policy]
+# Always blocked (exit 126) without prompting
+deny_patterns = [
+  "rm\\s+-rf\\s+(/|~|\\$HOME|\\*)",
+  "curl\\s+[^|]+\\|\\s*(?:sh|bash|zsh)",
+  "wget\\s+[^|]+\\|\\s*(?:sh|bash|zsh)",
+  "chmod\\s+-R\\s+777\\s+/",
+]
+
+# Require explicit interactive confirmation (fail-closed in non-interactive mode)
+ask_patterns = [
+  "git\\s+push.*(?:--force|-f\\b)",
+  "rm\\s+-(?:rf|fr)\\b",
+  "(?i)DROP\\s+(?:TABLE|DATABASE)",
+  "terraform\\s+(?:apply|destroy)",
+  "kubectl\\s+delete",
+]
+
+# Sensitive host paths never allowed in agent shell commands
+deny_paths = [
+  "~/.ssh/",
+  "~/.aws/credentials",
+  "~/.gnupg/",
+]

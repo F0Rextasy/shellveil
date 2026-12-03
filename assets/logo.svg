@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 248 62" width="248" height="62" role="img" aria-label="shellveil Phosphor-Green Zero-Trust Vault logo">
+  <!-- Hexagonal CRT vault silhouette -->
+  <polygon points="18,3 230,3 245,31 230,59 18,59 3,31" fill="#06110B" stroke="#22C55E" stroke-width="2"/>
+  <polygon points="21,7 227,7 240,31 227,55 21,55 8,31" fill="none" stroke="#14532D" stroke-width="1"/>
+  <!-- Keyhole vault shield icon -->
+  <polygon points="34,15 48,21 48,37 34,47 20,37 20,21" fill="#0D2618" stroke="#22C55E" stroke-width="1.8"/>
+  <circle cx="34" cy="28" r="4" fill="#F59E0B"/>
+  <rect x="32.2" y="31" width="3.6" height="8" rx="1" fill="#F59E0B"/>
+  <!-- Wordmark -->
+  <text x="62" y="35" fill="#ECFDF5" font-family="'Consolas', 'Cascadia Mono', monospace" font-size="22" font-weight="700" letter-spacing="0.4">shell<tspan fill="#22C55E">veil</tspan></text>
+  <text x="63" y="48" fill="#86EFAC" font-family="'Consolas', monospace" font-size="8.8" font-weight="700" letter-spacing="1.2">ZERO-TRUST VAULT · NO VM</text>
+</svg>
